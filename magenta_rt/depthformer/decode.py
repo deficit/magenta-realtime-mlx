@@ -102,25 +102,38 @@ def decode_with_classifier_free_guidance(
           ended=override(state.ended),
       )
 
-    return jax.lax.cond(
-        state.step > 0, lambda: _override_samples(state), lambda: state
+    # Use jnp.where on individual fields so shapes always match
+    overridden = _override_samples(state)
+    apply = state.step > 0
+    return state.replace(
+        sequences=jnp.where(apply, overridden.sequences, state.sequences),
+        cur_token=jnp.where(apply, overridden.cur_token, state.cur_token),
+        ended=jnp.where(apply, overridden.ended, state.ended),
     )
+
+  def _run_no_cfg():
+    decodes, scores = decode_fn(
+        *args,
+        logit_callback_fn=logit_callback_fn,
+        initial_index=initial_index,
+        **kwargs,
+    )
+    return decodes, scores
+
+  def _run_cfg():
+    decodes, scores = decode_fn(
+        *args,
+        logit_callback_fn=_cfg_logit_callback_fn,
+        state_callback_fn=_cfg_state_callback_fn,
+        initial_index=initial_index,
+        **kwargs,
+    )
+    return decodes, scores
 
   return jax.lax.cond(
       guidance_weight != 0.0,
-      lambda: decode_fn(  # pylint:disable=g-long-lambda
-          *args,
-          logit_callback_fn=_cfg_logit_callback_fn,
-          state_callback_fn=_cfg_state_callback_fn,
-          initial_index=initial_index,
-          **kwargs,
-      ),
-      lambda: decode_fn(
-          *args,
-          logit_callback_fn=logit_callback_fn,
-          initial_index=initial_index,
-          **kwargs,
-      ),
+      _run_cfg,
+      _run_no_cfg,
   )
 
 

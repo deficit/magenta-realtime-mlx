@@ -37,7 +37,6 @@ from typing import Any, List
 import jax
 import numpy as np
 import tensorflow as tf
-import tf2jax
 from typing_extensions import TypeAlias
 
 from . import asset
@@ -273,7 +272,7 @@ class SpectroStreamSavedModel(SpectroStreamBase):
     return result
 
   def _embed_batch(self, samples: BatchAudioSamples) -> BatchAcousticEmbedding:
-    return self._encoder(samples).cpu().numpy()
+    return np.array(self._encoder(samples))
 
   def _quantize_batch(
       self, embeddings: BatchAcousticEmbedding
@@ -286,7 +285,7 @@ class SpectroStreamSavedModel(SpectroStreamBase):
   def _reconstruct_batch(
       self, embeddings: BatchAcousticEmbedding
   ) -> BatchAudioSamples:
-    return self._decoder(embeddings).cpu().numpy()
+    return np.array(self._decoder(embeddings))
 
 
 class MockSpectroStream(SpectroStreamBase):
@@ -345,6 +344,7 @@ class SpectroStreamJAX(SpectroStreamSavedModel):
 
   @functools.cached_property
   def _encoder(self) -> Any:
+    import tf2jax  # lazy — requires JAX ≤0.4, avoid top-level import
     encoder = super()._encoder
     encode_fn, encoder_params = tf2jax.convert(
         encoder.__call__,
@@ -354,6 +354,7 @@ class SpectroStreamJAX(SpectroStreamSavedModel):
 
   @functools.cached_property
   def _decoder(self) -> Any:
+    import tf2jax  # lazy — requires JAX ≤0.4, avoid top-level import
     decoder = super()._decoder
     decode_fn, decoder_params = tf2jax.convert(
         decoder.__call__,

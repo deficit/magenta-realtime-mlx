@@ -510,7 +510,7 @@ class MagentaRTT5X(MagentaRTBase):
       raise ValueError(f"Unsupported tag: {tag}")
     if isinstance(device, str) and device not in _DEVICE_TO_CONFIGURATION:
       raise ValueError(f"Unsupported device: {device}")
-    codec = spectrostream.SpectroStreamJAX(lazy=lazy)
+    codec = spectrostream.SpectroStreamSavedModel(lazy=lazy)
     style_model = musiccoca.MusicCoCa(lazy=lazy)
     super().__init__(
         *args,
