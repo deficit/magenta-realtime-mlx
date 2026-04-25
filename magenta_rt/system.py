@@ -22,7 +22,6 @@ import hashlib
 from typing import Callable, Literal, Optional, Tuple
 import warnings
 
-import jax
 import numpy as np
 from typing_extensions import TypeAlias
 
@@ -31,7 +30,6 @@ from . import audio
 from . import musiccoca
 from . import spectrostream
 from . import utils
-from .depthformer import model
 
 
 @dataclasses.dataclass
@@ -554,6 +552,8 @@ class MagentaRTT5X(MagentaRTBase):
   @functools.cached_property
   def _llm(self) -> Callable:  # pylint: disable=g-bare-generic
     """Loads the t5x.InteractiveModel."""
+    from .depthformer import model
+    
     if self._checkpoint_dir is None:
       if self._tag == "base":
         path = "checkpoints/llm_base_x4286_c1860k.tar"
@@ -680,9 +680,11 @@ class MagentaRTT5X(MagentaRTBase):
     assert encoder_inputs.shape == (2, 1006)
 
     # Generate tokens / NLL scores.
+    # Generate tokens / NLL scores.
     max_decode_frames = kwargs.get(
         "max_decode_frames", self.config.chunk_length_frames
     )
+    import jax
     generated_tokens, _ = self._llm(
         {
             "encoder_input_tokens": encoder_inputs,
@@ -773,6 +775,185 @@ class MagentaRTT5X(MagentaRTBase):
     state.update(generated_rvq_tokens, xfade_samples)
 
     return (chunk, state)
+
+
+class MagentaRTMLX(MagentaRTBase):
+  """Native MLX Magenta RT system for Apple Silicon."""
+
+  def __init__(
+      self,
+      *args,
+      tag: str = "base",
+      guidance_weight: float = 3.0,
+      temperature: float = 1.1,
+      topk: int = 40,
+      checkpoint_dir: Optional[str] = None,
+      lazy: bool = True,
+      **kwargs,
+  ):
+      import os
+      
+      codec = spectrostream.SpectroStreamSavedModel(lazy=lazy)
+      style_model = musiccoca.MusicCoCa(lazy=lazy)
+      super().__init__(
+          *args,
+          config=MagentaRTConfiguration(
+              chunk_length=2.0,
+              context_length=10.0,
+              crossfade_length=0.04,
+              codec_sample_rate=codec.sample_rate,
+              codec_frame_rate=codec.frame_rate,
+              codec_rvq_codebook_size=codec.config.rvq_codebook_size,
+              style_rvq_codebook_size=style_model.config.rvq_codebook_size,
+              encoder_codec_rvq_depth=4,
+              encoder_style_rvq_depth=6,
+              decoder_codec_rvq_depth=16,
+          ),
+          codec=codec,
+          style_model=style_model,
+          **kwargs,
+      )
+      self._tag = tag
+      self._guidance_weight = guidance_weight
+      self._temperature = temperature
+      self._topk = topk
+      self._checkpoint_dir = checkpoint_dir
+      if not lazy:
+          self.warm_start()
+
+  @functools.cached_property
+  def _llm(self):
+      """Loads the DepthformerMLX model."""
+      from .depthformer.depthformer_mlx import load_model
+      import os
+      
+      # Default path based on tag
+      if self._checkpoint_dir is None:
+          # Assumes the safetensors file is at the root of the project for this demo
+          weights_path = "llm_base_mlx.safetensors"
+      else:
+          weights_path = os.path.join(self._checkpoint_dir, "llm_base_mlx.safetensors")
+          
+      if not os.path.exists(weights_path):
+          raise FileNotFoundError(f"Weights not found at {weights_path}")
+          
+      return load_model(weights_path)
+
+  def warm_start(self):
+      self._llm
+      style = self.embed_style("a tree falls in the forest")
+      self.generate_chunk(style=style)
+
+  def generate_chunk(
+      self,
+      state: Optional[MagentaRTState] = None,
+      style: Optional[musiccoca.StyleEmbedding] = None,
+      seed: Optional[int] = None,
+      **kwargs,
+  ) -> Tuple[audio.Waveform, MagentaRTState]:
+      import mlx.core as mx
+      
+      # Init state, style, and seed
+      if state is None:
+          state = self.init_state()
+      if seed is None:
+          seed = np.random.randint(0, 2**31)
+
+      mx.random.seed(seed + state.chunk_index)
+
+      # Prepare codec tokens
+      codec_tokens_lm = np.where(
+          state.context_tokens >= 0,
+          utils.rvq_to_llm(
+              np.maximum(state.context_tokens, 0),
+              self.config.codec_rvq_codebook_size,
+              self.config.vocab_codec_offset,
+          ),
+          np.full_like(state.context_tokens, self.config.vocab_mask_token),
+      )
+
+      # Prepare style tokens
+      if style is None:
+          style_tokens_lm = np.full(
+              (self.config.encoder_style_rvq_depth,),
+              self.config.vocab_mask_token,
+              dtype=np.int32,
+          )
+      else:
+          style_tokens = self.style_model.tokenize(style)
+          style_tokens = style_tokens[: self.config.encoder_style_rvq_depth]
+          style_tokens_lm = utils.rvq_to_llm(
+              style_tokens,
+              self.config.style_rvq_codebook_size,
+              self.config.vocab_style_offset,
+          )
+
+      # Prepare encoder input
+      encoder_inputs_pos = np.concatenate(
+          [
+              codec_tokens_lm[:, : self.config.encoder_codec_rvq_depth].reshape(-1),
+              style_tokens_lm,
+          ],
+          axis=0,
+      )
+      encoder_inputs_neg = encoder_inputs_pos.copy()
+      encoder_inputs_neg[-self.config.encoder_style_rvq_depth :] = self.config.vocab_mask_token
+      encoder_inputs = np.stack([encoder_inputs_pos, encoder_inputs_neg], axis=0)
+      
+      # Convert to MLX array
+      encoder_inputs_mx = mx.array(encoder_inputs, dtype=mx.int32)
+
+      # Generate tokens
+      max_decode_frames = kwargs.get("max_decode_frames", self.config.chunk_length_frames)
+      max_decode_steps = max_decode_frames * self.config.decoder_codec_rvq_depth
+      
+      generated_tokens_mx = self._llm.generate(
+          encoder_input_tokens=encoder_inputs_mx,
+          max_decode_steps=max_decode_steps,
+          guidance_weight=kwargs.get("guidance_weight", self._guidance_weight),
+          temperature=kwargs.get("temperature", self._temperature),
+          topk=kwargs.get("topk", self._topk),
+      )
+      
+      # Evaluate MLX graph to actually compute
+      mx.eval(generated_tokens_mx)
+      
+      # Process generated tokens back to numpy
+      generated_tokens = np.array(generated_tokens_mx)
+      generated_tokens = generated_tokens.reshape(
+          self.config.chunk_length_frames, self.config.decoder_codec_rvq_depth
+      )
+      generated_tokens = generated_tokens[:max_decode_frames]
+      
+      with warnings.catch_warnings():
+          warnings.simplefilter("ignore")
+          generated_rvq_tokens = utils.llm_to_rvq(
+              generated_tokens,
+              self.config.codec_rvq_codebook_size,
+              self.config.vocab_codec_offset,
+              safe=False,
+          )
+
+      # Crossfade & Decode
+      xfade_frames = state.context_tokens[-self.config.crossfade_length_frames :]
+      if state.chunk_index == 0:
+          xfade_frames = np.zeros_like(xfade_frames)
+      
+      xfade_tokens = np.concatenate([xfade_frames, generated_rvq_tokens], axis=0)
+      chunk_with_xfade = self.codec.decode(xfade_tokens)
+      
+      xfade_samples = chunk_with_xfade[-self.config.crossfade_length_samples :]
+      xfade_ramp = audio.crossfade_ramp(
+          self.config.crossfade_length_samples,
+          style="eqpower",
+      )[:, np.newaxis]
+      chunk = chunk_with_xfade[: -self.config.crossfade_length_samples]
+      
+      chunk.samples[: self.config.crossfade_length_samples] *= xfade_ramp
+      chunk.samples[: self.config.crossfade_length_samples] += state.crossfade_samples.samples * np.flip(xfade_ramp, axis=0)
+      
+      state.update(generated_rvq_tokens, xfade_samples)
+      return (chunk, state)
 
 
 MagentaRT = MagentaRTT5X  # Alias to indicate default codepath.

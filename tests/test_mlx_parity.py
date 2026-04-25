@@ -57,17 +57,17 @@ def jax_ref():
 def mlx_model():
     """
     Instantiate and return the MLX Depthformer model with weights loaded.
-
-    Replace this stub with the real MLX implementation once built.
     """
     try:
         import mlx.core as mx
-        # TODO: replace with actual MLX Depthformer import once built
-        # from magenta_rt.depthformer.model_mlx_native import DepthformerMLX
-        # model = DepthformerMLX()
-        # model.load_weights("llm_base_mlx.safetensors")
-        # return model
-        pytest.skip("MLX Depthformer not yet implemented — skipping MLX tests.")
+        from magenta_rt.depthformer.depthformer_mlx import load_model
+        weights_path = os.path.join(
+            os.path.dirname(__file__), '..', 'llm_base_mlx.safetensors'
+        )
+        if not os.path.exists(weights_path):
+            pytest.skip(f"Weights not found at {weights_path}")
+        model = load_model(weights_path)
+        return model
     except ImportError:
         pytest.skip("mlx not installed — skipping MLX tests.")
 
@@ -156,8 +156,9 @@ class TestMLXEncoderParity:
         import mlx.core as mx
         enc_in = mx.array(jax_ref['encoder_input'])
         mlx_enc_out = np.array(mlx_model.encode(enc_in))
+        jax_enc_out = _to_f32(jax_ref['encoder_output'])
         np.testing.assert_allclose(
-            mlx_enc_out, jax_ref['encoder_output'],
+            mlx_enc_out, jax_enc_out,
             rtol=RTOL_STRICT, atol=ATOL_STRICT,
             err_msg="Encoder output differs beyond float32 tolerance"
         )
@@ -167,8 +168,9 @@ class TestMLXEncoderParity:
         import mlx.core as mx
         enc_in = mx.array(jax_ref['encoder_input'])
         mlx_enc_out = np.array(mlx_model.encode(enc_in))
+        jax_enc_out = _to_f32(jax_ref['encoder_output'])
         np.testing.assert_allclose(
-            mlx_enc_out, jax_ref['encoder_output'],
+            mlx_enc_out, jax_enc_out,
             rtol=RTOL_LOOSE, atol=ATOL_LOOSE,
             err_msg="Encoder output differs beyond bfloat16 tolerance"
         )
