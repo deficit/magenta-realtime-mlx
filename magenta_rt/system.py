@@ -787,6 +787,7 @@ class MagentaRTMLX(MagentaRTBase):
       guidance_weight: float = 3.0,
       temperature: float = 1.1,
       topk: int = 40,
+      bits: Optional[int] = None,
       checkpoint_dir: Optional[str] = None,
       lazy: bool = True,
       **kwargs,
@@ -817,7 +818,9 @@ class MagentaRTMLX(MagentaRTBase):
       self._guidance_weight = guidance_weight
       self._temperature = temperature
       self._topk = topk
+      self._bits = bits
       self._checkpoint_dir = checkpoint_dir
+      self._style_cache = {}
       if not lazy:
           self.warm_start()
 
@@ -830,12 +833,41 @@ class MagentaRTMLX(MagentaRTBase):
       # Default path based on tag
       if self._checkpoint_dir is None:
           # Assumes the safetensors file is at the root of the project for this demo
-          weights_path = "llm_base_mlx.safetensors"
+          base_dir = "."
       else:
-          weights_path = os.path.join(self._checkpoint_dir, "llm_base_mlx.safetensors")
+          base_dir = self._checkpoint_dir
           
-      if not os.path.exists(weights_path):
-          raise FileNotFoundError(f"Weights not found at {weights_path}")
+      weights_path_4bit = os.path.join(base_dir, "llm_base_mlx_4bit.safetensors")
+      weights_path_8bit = os.path.join(base_dir, "llm_base_mlx_8bit.safetensors")
+      weights_path_fp16 = os.path.join(base_dir, "llm_base_mlx_fp16.safetensors")
+      weights_path_32bit = os.path.join(base_dir, "llm_base_mlx.safetensors")
+      
+      if self._bits == 4 and os.path.exists(weights_path_4bit):
+          weights_path = weights_path_4bit
+          print(f"Loading 4-bit quantized weights from {weights_path}")
+      elif self._bits == 8 and os.path.exists(weights_path_8bit):
+          weights_path = weights_path_8bit
+          print(f"Loading 8-bit quantized weights from {weights_path}")
+      elif self._bits == 16 and os.path.exists(weights_path_fp16):
+          weights_path = weights_path_fp16
+          print(f"Loading float16 weights from {weights_path}")
+      elif self._bits == 32 and os.path.exists(weights_path_32bit):
+          weights_path = weights_path_32bit
+          print(f"Loading unquantized float32 weights from {weights_path}")
+      elif os.path.exists(weights_path_4bit):
+          weights_path = weights_path_4bit
+          print(f"Loading default 4-bit quantized weights from {weights_path}")
+      elif os.path.exists(weights_path_8bit):
+          weights_path = weights_path_8bit
+          print(f"Loading default 8-bit quantized weights from {weights_path}")
+      elif os.path.exists(weights_path_fp16):
+          weights_path = weights_path_fp16
+          print(f"Loading default float16 weights from {weights_path}")
+      elif os.path.exists(weights_path_32bit):
+          weights_path = weights_path_32bit
+          print(f"Loading default float32 weights from {weights_path}")
+      else:
+          raise FileNotFoundError(f"Weights not found in {base_dir}")
           
       return load_model(weights_path)
 
@@ -880,13 +912,19 @@ class MagentaRTMLX(MagentaRTBase):
               dtype=np.int32,
           )
       else:
-          style_tokens = self.style_model.tokenize(style)
-          style_tokens = style_tokens[: self.config.encoder_style_rvq_depth]
-          style_tokens_lm = utils.rvq_to_llm(
-              style_tokens,
-              self.config.style_rvq_codebook_size,
-              self.config.vocab_style_offset,
-          )
+          # Use id(style) as cache key for efficiency, assuming style embedding is reused
+          style_id = id(style)
+          if style_id in self._style_cache:
+              style_tokens_lm = self._style_cache[style_id]
+          else:
+              style_tokens = self.style_model.tokenize(style)
+              style_tokens = style_tokens[: self.config.encoder_style_rvq_depth]
+              style_tokens_lm = utils.rvq_to_llm(
+                  style_tokens,
+                  self.config.style_rvq_codebook_size,
+                  self.config.vocab_style_offset,
+              )
+              self._style_cache[style_id] = style_tokens_lm
 
       # Prepare encoder input
       encoder_inputs_pos = np.concatenate(

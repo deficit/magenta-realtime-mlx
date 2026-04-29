@@ -77,10 +77,10 @@ class MultiHeadAttention(nn.Module):
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = head_dim
-        self.query = DenseKernel(d_model, num_heads * head_dim)
-        self.key = DenseKernel(d_model, num_heads * head_dim)
-        self.value = DenseKernel(d_model, num_heads * head_dim)
-        self.out = DenseKernel(num_heads * head_dim, d_model)
+        self.query = nn.Linear(d_model, num_heads * head_dim, bias=False)
+        self.key = nn.Linear(d_model, num_heads * head_dim, bias=False)
+        self.value = nn.Linear(d_model, num_heads * head_dim, bias=False)
+        self.out = nn.Linear(num_heads * head_dim, d_model, bias=False)
 
     def __call__(
         self,
@@ -137,14 +137,7 @@ class MultiHeadAttention(nn.Module):
         return self.out(out)
 
 
-class DenseKernel(nn.Module):
-    """Linear layer with kernel matching Flax DenseGeneral (no bias)."""
-    def __init__(self, d_in: int, d_out: int):
-        super().__init__()
-        self.kernel = mx.zeros((d_in, d_out))
 
-    def __call__(self, x: mx.array) -> mx.array:
-        return x @ self.kernel
 
 
 class GatedGeLUMLP(nn.Module):
@@ -154,9 +147,9 @@ class GatedGeLUMLP(nn.Module):
     """
     def __init__(self, d_model: int, d_ff: int):
         super().__init__()
-        self.wi_0 = DenseKernel(d_model, d_ff)
-        self.wi_1 = DenseKernel(d_model, d_ff)
-        self.wo = DenseKernel(d_ff, d_model)
+        self.wi_0 = nn.Linear(d_model, d_ff, bias=False)
+        self.wi_1 = nn.Linear(d_model, d_ff, bias=False)
+        self.wo = nn.Linear(d_ff, d_model, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
         return self.wo(nn.gelu(self.wi_0(x)) * self.wi_1(x))
@@ -168,10 +161,11 @@ class RelativePositionBias(nn.Module):
     Stores rel_embedding of shape (num_heads, num_buckets) and computes
     a bias matrix of shape (1, num_heads, query_len, key_len).
     """
-    def __init__(self, num_heads: int, num_buckets: int, max_distance: int):
+    def __init__(self, num_heads: int, num_buckets: int, max_distance: int, bidirectional: bool = False):
         super().__init__()
         self.num_buckets = num_buckets
         self.max_distance = max_distance
+        self.bidirectional = bidirectional
         self.rel_embedding = mx.zeros((num_heads, num_buckets))
 
     def __call__(self, query_len: int, key_len: int, offset: int = 0) -> mx.array:
@@ -187,14 +181,17 @@ class RelativePositionBias(nn.Module):
         return bias[None, :, :, :]  # (1, H, Q, K)
 
     def _relative_position_bucket(self, relative_position: mx.array) -> mx.array:
-        """Maps relative position to bucket index (T5 bidirectional scheme)."""
+        """Maps relative position to bucket index."""
         num_buckets = self.num_buckets
         ret = mx.zeros(relative_position.shape, dtype=mx.int32)
         n = -relative_position
 
-        num_buckets //= 2
-        ret = ret + mx.where(n < 0, num_buckets, 0).astype(mx.int32)
-        n = mx.abs(n)
+        if self.bidirectional:
+            num_buckets //= 2
+            ret = ret + mx.where(n < 0, num_buckets, 0).astype(mx.int32)
+            n = mx.abs(n)
+        else:
+            n = mx.maximum(n, mx.array(0))
 
         max_exact = num_buckets // 2
         is_small = n < max_exact
@@ -205,7 +202,7 @@ class RelativePositionBias(nn.Module):
             * (num_buckets - max_exact)
         ).astype(mx.int32)
         val_if_large = mx.minimum(val_if_large, mx.array(num_buckets - 1))
-        ret = ret + mx.where(is_small, n, val_if_large).astype(mx.int32)
+        ret = ret + mx.where(is_small, n.astype(mx.int32), val_if_large)
         return ret
 
 
@@ -295,7 +292,7 @@ class DepthDecoderLayer(nn.Module):
         x: mx.array,
         mask: Optional[mx.array] = None,
         relpos_bias: Optional[mx.array] = None,
-        cache: Optional[tuple[mx.array, mx.array]] = None,
+        cache: Optional[mx.array] = None,
     ):
         h = self.pre_self_attention_layer_norm(x)
         if cache is not None:
@@ -492,12 +489,6 @@ class DepthformerMLX(nn.Module):
                 # Depth input for q>0 is the embedding of the previous token
                 depth_input = embedded
                 
-            # Add to previous embeddings (we store the embedding of the token that just entered the depth decoder)
-            # Wait, the formulation says `[temporal_context, emb[1:, :-1]]`.
-            # This means `emb[0]` is NOT used for depth input. `emb` at q=1 is the token generated at q=0.
-            # So `depth_input` is exactly correct.
-            # We just need to save the embedding of the token generated at this step for the temporal mean-pooling.
-            
             # Run depth decoder
             depth_out, depth_cache = self.decoder.decoder.depth_decoder(
                 depth_input, cache=depth_cache
@@ -529,14 +520,12 @@ class DepthformerMLX(nn.Module):
             
             # We generated the token for this step.
             # We need to save its embedding to `prev_q_embeddings` so it can be pooled for the next temporal step.
-            # Wait, `prev_q_embeddings` needs the embeddings of the tokens generated in this frame.
             next_embedded = self.token_embedder(next_token)
             
             # Broadcast next_token to (B, 1) to feed into the next step
             current_token = mx.repeat(next_token, B, axis=0)
             
-            # For pooling, we use the embedding of the generated token. Wait, T5 teacher forcing uses the targets!
-            # Since we are autoregressive, the target is the generated token.
+            # For pooling, we use the embedding of the generated token.
             # Both positive and negative paths need the same token for the next step, so we use `current_token`.
             prev_q_embeddings.append(self.token_embedder(current_token)[:, 0, :])
             
@@ -577,7 +566,7 @@ class Decoder(nn.Module):
         super().__init__()
         self.decoder = DecoderInner(cfg)
         self.decoder_norm = RMSNorm(cfg.d_model)
-        self.logits_dense = DenseKernel(cfg.d_model, cfg.vocab_size)
+        self.logits_dense = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
 
     def __call__(
         self,
@@ -659,7 +648,9 @@ class TemporalDecoder(nn.Module):
     def __init__(self, cfg: DepthformerConfig):
         super().__init__()
         self.layers = [TemporalDecoderLayer(cfg) for _ in range(cfg.num_temporal_layers)]
-        self.relpos_bias = RelativePositionBias(cfg.num_heads, cfg.temporal_relpos_buckets, cfg.temporal_max_distance)
+        self.relpos_bias = RelativePositionBias(
+            cfg.num_heads, cfg.temporal_relpos_buckets, cfg.temporal_max_distance, bidirectional=False
+        )
 
     def __call__(
         self,
@@ -700,7 +691,9 @@ class DepthDecoder(nn.Module):
     def __init__(self, cfg: DepthformerConfig):
         super().__init__()
         self.depth_layers = [DepthDecoderLayer(cfg) for _ in range(cfg.num_depth_layers)]
-        self.relpos_bias_depth = RelativePositionBias(cfg.num_heads, cfg.depth_relpos_buckets, cfg.depth_max_distance)
+        self.relpos_bias_depth = RelativePositionBias(
+            cfg.num_heads, cfg.depth_relpos_buckets, cfg.depth_max_distance, bidirectional=False
+        )
 
     def __call__(
         self,
@@ -796,11 +789,30 @@ def load_model(weights_path: str, cfg: Optional[DepthformerConfig] = None) -> De
     #   layers_N  →  layers.N     (encoder, temporal decoder)
     #   depth_layers_N  →  depth_layers.N   (depth decoder)
     remapped = {}
+    is_quantized = False
     for key, value in weights.items():
+        if "scales" in key or "biases" in key:
+            is_quantized = True
         new_key = re.sub(r'layers_(\d+)', r'layers.\1', key)
-        new_key = re.sub(r'depth_layers\.(\d+)', r'depth_layers.\1', new_key)
+        new_key = re.sub(r'depth_layers_(\d+)', r'depth_layers.\1', new_key)
+        
         remapped[new_key] = value
 
-    model.load_weights(list(remapped.items()), strict=False)
+    bits = 8
+    if "4bit" in weights_path:
+        bits = 4
+
+    if is_quantized:
+        nn.quantize(model, group_size=64, bits=bits)
+
+    print(f"Loading {len(remapped)} weights into model...")
+    model.load_weights(list(remapped.items()), strict=True)
+    
+    # Cast all parameters to float32 to prevent float16 overflow 
+    # (T5 was trained in bfloat16 and activations often exceed 65504)
+    if not is_quantized and "fp16" in weights_path:
+        print("Casting model to float32 to prevent fp16 overflow...")
+        import mlx.utils
+        model.update(mlx.utils.tree_map(lambda x: x.astype(mx.float32), model.parameters()))
     mx.eval(model.parameters())
     return model
