@@ -994,4 +994,18 @@ class MagentaRTMLX(MagentaRTBase):
       return (chunk, state)
 
 
-MagentaRT = MagentaRTT5X  # Alias to indicate default codepath.
+def MagentaRT(*args, backend: str = "jax", **kwargs):
+  """Factory function to instantiate the requested Magenta RT backend."""
+  if backend == "mlx":
+    try:
+      import mlx.core as mx  # pylint: disable=unused-import
+    except ImportError as e:
+      raise ImportError(
+          "MLX backend requested but mlx is not installed. "
+          "Please install it with `pip install mlx` on an Apple Silicon Mac."
+      ) from e
+    return MagentaRTMLX(*args, **kwargs)
+  elif backend == "jax":
+    return MagentaRTT5X(*args, **kwargs)
+  else:
+    raise ValueError(f"Unknown backend: {backend}. Choose 'jax' or 'mlx'.")

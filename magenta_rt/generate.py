@@ -63,6 +63,12 @@ _DEVICE = flags.DEFINE_string(
     'gpu',
     'Device to use.',
 )
+_BACKEND = flags.DEFINE_string(
+    'backend',
+    'jax',
+    'Backend to use (jax or mlx).',
+)
+
 
 
 def main(unused_argv):
@@ -100,7 +106,7 @@ def main(unused_argv):
 
   # Init system
   magenta_rt = system.MagentaRT(
-      tag=_TAG.value, device=_DEVICE.value, lazy=False
+      tag=_TAG.value, device=_DEVICE.value, lazy=False, backend=_BACKEND.value
   )
 
   # Blend styles
